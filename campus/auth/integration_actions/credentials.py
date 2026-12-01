@@ -18,6 +18,7 @@ from campus.common import schema
 from campus.common.errors import api_errors
 
 from .. import integrations
+from ..oauth_proxy.base import refresh_stored_token
 from ..resources import credentials as creds_resource
 
 
@@ -75,12 +76,13 @@ def load_released_credential(
 
     # Silent refresh from the stored refresh token so the action always
     # runs on a live access token (invariant B2: the refresh token
-    # itself never leaves the process)
+    # itself never leaves the process). A provider-side revocation
+    # translates to 403 UPSTREAM_GRANT_REVOKED via the shared helper.
     if token.is_expired():
-        token = proxy._oauth2.refresh_token(
-            token,
-            client_id=proxy._CLIENT_ID,
-            client_secret=proxy._CLIENT_SECRET,
+        token = refresh_stored_token(
+            proxy, token,
+            user_id=user_id,
+            integration=integration.slug,
         )
         creds_resource[provider_str][user_id].update(
             client_id=config.client_id,
