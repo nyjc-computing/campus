@@ -20,6 +20,7 @@ from campus.common.errors import api_errors, auth_errors
 
 from .. import get_yapper, integrations
 from .. import scopes as campus_scopes
+from ..oauth_proxy.base import refresh_stored_token
 from ..resources import credentials as creds_resource
 from ..resources import vault as vault_resource
 
@@ -267,13 +268,11 @@ def release_upstream_token(
 
     # Silent refresh: Campus refreshes from its stored refresh token so
     # callers only ever see a live access token (invariant B2: the
-    # refresh token itself never leaves)
+    # refresh token itself never leaves). A provider-side revocation
+    # translates to 403 UPSTREAM_GRANT_REVOKED (re-consent UX), not a
+    # 500 with the remediation details stripped.
     if token.is_expired():
-        token = proxy._oauth2.refresh_token(
-            token,
-            client_id=proxy._CLIENT_ID,
-            client_secret=proxy._CLIENT_SECRET,
-        )
+        token = refresh_stored_token(proxy, token, user_id=user_id)
         creds_resource[provider][user_id].update(
             client_id=upstream_client_id,
             token=token,
@@ -466,12 +465,14 @@ def release_integration_token(
 
     # Silent refresh: Campus refreshes from its stored refresh token so
     # callers only ever see a live access token (invariant B2: the
-    # refresh token itself never leaves)
+    # refresh token itself never leaves). A provider-side revocation
+    # translates to 403 UPSTREAM_GRANT_REVOKED (re-consent UX), not a
+    # 500 with the remediation details stripped.
     if token.is_expired():
-        token = integration_proxy._oauth2.refresh_token(
-            token,
-            client_id=integration_proxy._CLIENT_ID,
-            client_secret=integration_proxy._CLIENT_SECRET,
+        token = refresh_stored_token(
+            integration_proxy, token,
+            user_id=user_id,
+            integration=campus_integration.slug,
         )
         creds_resource[provider_str][user_id].update(
             client_id=config.client_id,

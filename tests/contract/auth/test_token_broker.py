@@ -16,9 +16,11 @@ These tests verify the custodial release of upstream access tokens
 """
 
 import unittest
+from unittest import mock
 
 import campus.model
 from campus.common import env, schema
+from campus.common.errors import token_errors
 from tests.fixtures import services
 from tests.fixtures.tokens import get_basic_auth_headers
 
@@ -327,3 +329,185 @@ class TestTokenBrokerContract(unittest.TestCase):
             headers=self.auth_headers,
         )
         self.assertEqual(patch_response.status_code, 403)
+
+
+class TestUpstreamGrantRevoked(unittest.TestCase):
+    """A provider-side revocation surfaces as 403 UPSTREAM_GRANT_REVOKED.
+
+    When the stored upstream token is expired and the provider refuses
+    the silent refresh (oauthlib InvalidGrantError — Google's
+    "Token has been expired or revoked"), the broker must translate it
+    into the machine-readable revocation contract with
+    provider/integration/user_id details, not leak an unhandled oauthlib
+    exception as a 500 whose envelope strips every remediation detail.
+    Observed live 2026-12-01: a Google-revoked classroom grant 500'd the
+    release and campus-classroom could only show a generic failure.
+    """
+
+    GOOGLE_CLASSROOM_SCOPE = (
+        "https://www.googleapis.com/auth/classroom.courses.readonly"
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.manager = services.create_service_manager()
+        cls.manager.initialize()
+        cls.app = cls.manager.auth_app
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.manager.cleanup()
+
+    def _revoked_google_proxy(self, provider: str) -> mock.Mock:
+        """A google proxy whose silent refresh raises the campus
+        TokenError taxonomy error the webauth scheme produces on a
+        provider-side {"error": "invalid_grant"} response."""
+        proxy = mock.Mock()
+        proxy.provider = provider
+        proxy.scopes = [self.GOOGLE_CLASSROOM_SCOPE]
+        proxy._oauth2.refresh_token.side_effect = (
+            token_errors.InvalidGrantError(
+                "Token has been expired or revoked."
+            )
+        )
+        return proxy
+
+    def _seed_expired_credential(self, provider: str, client_id: str) -> None:
+        from campus.auth import resources as auth_resources
+
+        auth_resources.credentials[provider][USER_ID].update(
+            client_id=client_id,
+            token=campus.model.OAuthToken(
+                id="expired-google-token",
+                expires_in=-3600,
+                scopes=["email", "profile"],
+            ),
+        )
+
+    def _release(self, bearer_token: str, body: dict, path: str) -> dict:
+        assert self.app
+        client = self.app.test_client()
+        response = client.post(
+            path,
+            json=body,
+            headers={"Authorization": f"Bearer {bearer_token}"},
+        )
+        return response
+
+    def test_identity_release_revoked_grant_is_403_upstream_grant_revoked(self):
+        """Identity route: expired token + refused refresh -> 403 code."""
+        from campus.auth import resources as auth_resources
+
+        self.manager.clear_test_data()
+        auth_resources.vault["google"]["CLIENT_ID"] = GOOGLE_CLIENT_ID
+        auth_resources.vault["google"]["CLIENT_SECRET"] = (
+            "test-google-client-secret"
+        )
+        basic = get_basic_auth_headers(env.CLIENT_ID, env.CLIENT_SECRET)
+        # Identity scopes only on this route (non-identity asks are a
+        # 400 refused before the credential is even read).
+        create = self.app.test_client().post(
+            "/auth/v1/clients/",
+            json={
+                "name": "revoked-identity-client",
+                "description": "revocation contract test",
+                "token_bridge": True,
+                "upstream_scopes": {"google": ["email"]},
+            },
+            headers=basic,
+        )
+        self.assertEqual(create.status_code, 200)
+        bridge_client_id = create.get_json()["id"]
+        auth_resources.credentials["campus"][USER_ID].update(
+            client_id=bridge_client_id,
+            token=campus.model.OAuthToken(
+                id="campus-revoked-bearer", expires_in=3600, scopes=["read"],
+            ),
+        )
+        self._seed_expired_credential("google", GOOGLE_CLIENT_ID)
+
+        proxy = self._revoked_google_proxy("google")
+        with mock.patch(
+            "campus.auth.oauth_proxy.google.get_proxy", return_value=proxy,
+        ):
+            response = self._release(
+                "campus-revoked-bearer",
+                {"min_scopes": ["email"]},
+                "/auth/v1/broker/google/",
+            )
+
+        self.assertEqual(response.status_code, 403)
+        body = response.get_json()
+        self.assertEqual(body["error"]["code"], "UPSTREAM_GRANT_REVOKED")
+        self.assertEqual(
+            body["error"]["details"],
+            {"provider": "google", "user_id": str(USER_ID)},
+        )
+        # The refresh was attempted exactly once; the dead token is not
+        # written back over the stored credential.
+        proxy._oauth2.refresh_token.assert_called_once()
+        stored = auth_resources.credentials["google"][USER_ID].get(
+            GOOGLE_CLIENT_ID
+        )
+        self.assertEqual(stored.token.id, "expired-google-token")
+
+    def test_integration_release_revoked_grant_is_403_upstream_grant_revoked(self):
+        """Integration route: same contract, namespaced provider + slug."""
+        from campus.auth import resources as auth_resources
+
+        self.manager.clear_test_data()
+        auth_resources.vault["google.classroom"]["CLIENT_ID"] = (
+            GOOGLE_CLIENT_ID
+        )
+        auth_resources.vault["google.classroom"]["CLIENT_SECRET"] = (
+            "test-google-client-secret"
+        )
+        auth_resources.vault["google.classroom"]["SCOPES"] = (
+            self.GOOGLE_CLASSROOM_SCOPE
+        )
+        basic = get_basic_auth_headers(env.CLIENT_ID, env.CLIENT_SECRET)
+        create = self.app.test_client().post(
+            "/auth/v1/clients/",
+            json={
+                "name": "revoked-integration-client",
+                "description": "revocation contract test",
+                "token_bridge": True,
+                "upstream_scopes": {
+                    "google.classroom": [self.GOOGLE_CLASSROOM_SCOPE],
+                },
+            },
+            headers=basic,
+        )
+        self.assertEqual(create.status_code, 200)
+        bridge_client_id = create.get_json()["id"]
+        auth_resources.credentials["campus"][USER_ID].update(
+            client_id=bridge_client_id,
+            token=campus.model.OAuthToken(
+                id="campus-revoked-bearer", expires_in=3600, scopes=["read"],
+            ),
+        )
+        self._seed_expired_credential(
+            "google.classroom", GOOGLE_CLIENT_ID
+        )
+
+        proxy = self._revoked_google_proxy("google.classroom")
+        with mock.patch(
+            "campus.auth.oauth_proxy.google.get_proxy", return_value=proxy,
+        ):
+            response = self._release(
+                "campus-revoked-bearer",
+                {"min_scopes": [self.GOOGLE_CLASSROOM_SCOPE]},
+                "/auth/v1/broker/google/classroom/",
+            )
+
+        self.assertEqual(response.status_code, 403)
+        body = response.get_json()
+        self.assertEqual(body["error"]["code"], "UPSTREAM_GRANT_REVOKED")
+        self.assertEqual(
+            body["error"]["details"],
+            {
+                "provider": "google.classroom",
+                "integration": "classroom",
+                "user_id": str(USER_ID),
+            },
+        )
