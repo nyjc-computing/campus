@@ -8,7 +8,7 @@ authentication providers to obtain access tokens for user authentication.
 
 import contextlib
 from abc import ABC, abstractmethod
-from typing import Iterator, Literal, Self
+from typing import Any, Iterator, Literal, Self
 
 import flask
 import werkzeug
@@ -178,13 +178,18 @@ class AuthProxy(ABC):
 
 
 def refresh_stored_token(
-        proxy: AuthProxy,
+        proxy: Any,
         token: campus.model.OAuthToken,
         *,
         user_id: schema.UserID,
         integration: str | None = None,
 ) -> campus.model.OAuthToken:
     """Silently refresh a stored upstream access token (invariant B2).
+
+    ``proxy`` is untyped on purpose, like the broker's _get_proxy and
+    the integration-action loader's get_integration_proxy: the
+    importlib seam carries no stubs, and ``_oauth2`` is the concrete
+    proxies' OAuth2 scheme — the broker-established refresh surface.
 
     The one refresh surface shared by the broker routes and the
     integration-action credential loader: refreshes from the stored
