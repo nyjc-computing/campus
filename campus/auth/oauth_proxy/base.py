@@ -8,7 +8,7 @@ authentication providers to obtain access tokens for user authentication.
 
 import contextlib
 from abc import ABC, abstractmethod
-from typing import Iterator, Literal, Self
+from typing import Any, Iterator, Literal, Self
 
 import flask
 import werkzeug
@@ -17,6 +17,7 @@ import campus.config
 import campus.model
 from campus.common import schema
 from campus.common.errors import auth_errors
+from campus.common.errors.base import ErrorConstant
 
 from .. import resources
 
@@ -174,3 +175,61 @@ class AuthProxy(ABC):
             yield self.with_token(token)
         finally:
             self.release_token()
+
+
+def refresh_stored_token(
+        proxy: Any,
+        token: campus.model.OAuthToken,
+        *,
+        user_id: schema.UserID,
+        integration: str | None = None,
+) -> campus.model.OAuthToken:
+    """Silently refresh a stored upstream access token (invariant B2).
+
+    ``proxy`` is untyped on purpose, like the broker's _get_proxy and
+    the integration-action loader's get_integration_proxy: the
+    importlib seam carries no stubs, and ``_oauth2`` is the concrete
+    proxies' OAuth2 scheme — the broker-established refresh surface.
+
+    The one refresh surface shared by the broker routes and the
+    integration-action credential loader: refreshes from the stored
+    refresh token via the proxy's OAuth2 session so callers only ever
+    see a live access token, translating a provider-side revocation
+    into the UPSTREAM_GRANT_REVOKED contract — 403 with
+    provider/integration/user_id details, the code downstream apps
+    (campus-classroom) key their reconnect UX on. Before this
+    translation an upstream revocation surfaced as an unhandled oauthlib
+    exception (a 500 whose envelope stripped every remediation detail —
+    observed live 2026-12-01 with a Google-revoked classroom grant).
+
+    The refresh token itself never leaves the process (invariant B2).
+    """
+    from campus.common.errors import api_errors, token_errors
+
+    provider = proxy.provider
+    try:
+        return proxy._oauth2.refresh_token(
+            token,
+            client_id=proxy._CLIENT_ID,
+            client_secret=proxy._CLIENT_SECRET,
+        )
+    except token_errors.InvalidGrantError:
+        # The webauth scheme translates the provider's token-endpoint
+        # {"error": "invalid_grant"} into the campus TokenError taxonomy
+        # — a revoked/expired REFRESH token (Google's "Token has been
+        # expired or revoked"). Other token errors (invalid_client =
+        # vault secret mismatch, ...) are genuine configuration bugs and
+        # keep their generic handling.
+        details: dict[str, object] = {
+            "provider": provider,
+            "user_id": str(user_id),
+        }
+        if integration:
+            details["integration"] = integration
+        raise api_errors.ForbiddenError(
+            f"The user's {provider} grant was revoked or has expired at "
+            "the provider; reconnect via the integration connect flow "
+            "to restore it",
+            error_code=ErrorConstant.UPSTREAM_GRANT_REVOKED,
+            **details,
+        ) from None
