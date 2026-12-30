@@ -171,17 +171,40 @@ Adopting the pattern in a consumer app:
    gateway hostname end-to-end (landing → login → Google → finalize →
    app surface) and the origin domain (root paths).
 
-## Adoption state (2026-11-26)
+## Adoption state (2026-12-30)
 
-- **nyxchange-timetable-v2**: flask-campus 0.2.8; auth surface + static
-  prefix-mounted (ttv2#194). Its own timetable blueprint still carries
-  `url_prefix="/timetable"` — a half-state in which generated links
-  double the namespace behind the gateway (`/timetable/timetable/…`)
-  and single-prefixed deep links 404; root-first conversion in flight.
-- **campus-admin / campus-profile / campus-classroom**: flask-campus
-  0.2.7 — the gateway header is inert to them; sign-ins happen on their
-  own domains. Adoption pending (opt-in per app).
-- **campus-apphost**: serves `/apps/` anonymously; no flask-campus pin.
+Every consumer namespace is root-first; the literal-namespace exception
+("app-section under the app's own namespace root") is retired — legacy
+literal shapes survive only as redirects onto the canonical rules.
+
+- **nyxchange-timetable-v2**: root-first (the 2026-11-26 half-state —
+  auth surface prefix-mounted via ttv2#194, timetable blueprint still
+  carrying `url_prefix` — is gone; verified live 2026-12-29); the
+  fleet's reference implementation.
+- **campus-classroom**: root-first, flask-campus 0.2.11; the
+  server-built URLs handed to Google carry the namespace
+  (classroom#204/#205).
+- **campus-apphost** (same repo, `EMBED_MODE=1`): root-first shapes
+  (`/`, `/add`, `/edit/<slug>`, `/myapps`, `/new`, `/embed/<a>/<q>`)
+  behind the `/apps/` namespace (classroom#207/#208/#209). The literal
+  `/apps/*` rules are retired behind a SCRIPT_NAME-aware alias, so
+  pre-migration doubled links (`/apps/apps/…`) still resolve in
+  bounded hops; the apphost containment allowlist is kept in
+  root-first form. Published embed URLs (`{origin}/apps/embed/…`)
+  never changed shape.
+- **campus-admin**: root-first canonical shapes with the literal
+  `/admin/*` shapes kept as origin aliases (campus-admin#112 series);
+  sign-in `next=` is namespace-preserving on flask-campus 0.2.11
+  (campus-admin#117/#118).
+- **campus-profile**: root-first on flask-campus 0.2.11
+  (campus-profile#87/#88): `/` is the signed-in profile page, the
+  public landing lives at `/welcome` (still the logout target), the
+  literal `/profile/*` shapes redirect (302 GET / 307 POST), and
+  static assets namespace automatically.
+
+Deployment pairing is unchanged: the gateway sets
+`X-Forwarded-Prefix` on every consumer location and on none of the
+core trio.
 
 ## History
 
@@ -189,4 +212,5 @@ Gateway consumer mounts campus#1274; fleet session cookies campus#1290;
 callback-registration ordering campus#1291; gateway umbrella campus#1295;
 superseded gateway-side rewrites campus#1306 (removed); namespaced login
 blueprint flask-campus#47; PrefixFix flask-campus#50; ttv2 opt-in
-ttv2#182/#187 and PrefixFix adoption ttv2#194.
+ttv2#182/#187 and PrefixFix adoption ttv2#194; fleet-wide root-first
+standardisation pass admin#117 / profile#87 / classroom#207 (2026-12-30).
